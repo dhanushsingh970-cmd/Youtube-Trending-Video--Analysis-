@@ -1,14 +1,18 @@
+import argparse
+import csv
 import os
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pandas as pd
 import requests
 
 SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
 DATA_FILE = Path(__file__).with_name("TamilNadu_YouTube_Data.csv")
+DATABASE_FILE = Path(__file__).with_name("youtube_data.db")
 REFRESH_INTERVAL_SECONDS = 60
 BATCH_SIZE = 50
 TARGET_YEAR = 2026
@@ -56,6 +60,84 @@ DATA_COLUMNS = [
     "Comments",
     "Collected_Date",
 ]
+
+
+def connect_database() -> sqlite3.Connection:
+    connection = sqlite3.connect(DATABASE_FILE)
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS videos (
+            Video_ID TEXT PRIMARY KEY,
+            Title TEXT NOT NULL,
+            Channel TEXT NOT NULL,
+            Published_Date TEXT NOT NULL,
+            Views INTEGER NOT NULL,
+            Likes INTEGER NOT NULL,
+            Comments INTEGER NOT NULL,
+            Collected_Date TEXT NOT NULL
+        )
+        """
+    )
+    connection.commit()
+    return connection
+
+
+def read_csv_records() -> list[dict[str, object]]:
+    with DATA_FILE.open("r", encoding="utf-8-sig", newline="") as csv_file:
+        reader = csv.DictReader(csv_file)
+        missing_columns = set(DATA_COLUMNS) - set(reader.fieldnames or [])
+        if missing_columns:
+            missing = ", ".join(sorted(missing_columns))
+            raise ValueError(f"{DATA_FILE} is missing required columns: {missing}")
+
+        records = []
+        for row in reader:
+            records.append(
+                {
+                    "Video_ID": (row["Video_ID"] or "").strip(),
+                    "Title": row["Title"] or "",
+                    "Channel": row["Channel"] or "",
+                    "Published_Date": row["Published_Date"] or "",
+                    "Views": int(row["Views"] or 0),
+                    "Likes": int(row["Likes"] or 0),
+                    "Comments": int(row["Comments"] or 0),
+                    "Collected_Date": row["Collected_Date"] or "",
+                }
+            )
+    return [record for record in records if record["Video_ID"]]
+
+
+def insert_records(
+    connection: sqlite3.Connection, records: list[dict[str, object]]
+) -> None:
+    placeholders = ", ".join("?" for _ in DATA_COLUMNS)
+    columns = ", ".join(DATA_COLUMNS)
+    connection.executemany(
+        f"INSERT OR REPLACE INTO videos ({columns}) VALUES ({placeholders})",
+        [tuple(record[column] for column in DATA_COLUMNS) for record in records],
+    )
+    connection.commit()
+
+
+def initialize_database() -> None:
+    with closing(connect_database()) as connection:
+        row_count = connection.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+        if row_count == 0 and DATA_FILE.is_file():
+            insert_records(connection, read_csv_records())
+
+
+def export_database_to_csv() -> int:
+    initialize_database()
+    with closing(connect_database()) as connection:
+        rows = connection.execute(
+            f"SELECT {', '.join(DATA_COLUMNS)} FROM videos ORDER BY rowid"
+        ).fetchall()
+
+    with DATA_FILE.open("w", encoding="utf-8", newline="") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(DATA_COLUMNS)
+        writer.writerows(rows)
+    return len(rows)
 
 
 def is_target_year(published_at: str) -> bool:
@@ -129,41 +211,43 @@ def create_initial_dataset() -> int:
             "YouTube search returned no videos; the dataset CSV was not created."
         )
 
-    pd.DataFrame(videos, columns=DATA_COLUMNS).to_csv(DATA_FILE, index=False)
+    with closing(connect_database()) as connection:
+        insert_records(connection, videos)
+    export_database_to_csv()
     return len(videos)
 
 
 def refresh_dataset() -> int:
+    initialize_database()
     if not API_KEY:
         raise RuntimeError(
             "Set YOUTUBE_API_KEY in the environment or in the .env file."
         )
 
-    if not DATA_FILE.exists():
+    with closing(connect_database()) as connection:
+        rows = connection.execute(
+            f"SELECT {', '.join(DATA_COLUMNS)} FROM videos ORDER BY rowid"
+        ).fetchall()
+
+    if not rows:
         return create_initial_dataset()
 
-    df = pd.read_csv(DATA_FILE, dtype={"Video_ID": "string"})
-    if "Video_ID" not in df.columns:
-        raise ValueError(f"{DATA_FILE} must contain a Video_ID column.")
-    if "Published_Date" not in df.columns:
-        raise ValueError(f"{DATA_FILE} must contain a Published_Date column.")
-
-    published_years = pd.to_datetime(
-        df["Published_Date"], utc=True, errors="coerce"
-    ).dt.year
-    df = df.loc[published_years == TARGET_YEAR].copy()
-    if df.empty:
+    records = [dict(zip(DATA_COLUMNS, row)) for row in rows]
+    records = [
+        record for record in records if is_target_year(record["Published_Date"])
+    ]
+    if not records:
         return create_initial_dataset()
 
     video_ids = list(
         dict.fromkeys(
-            video_id.strip()
-            for video_id in df["Video_ID"].dropna().astype(str)
-            if video_id.strip()
+            record["Video_ID"].strip()
+            for record in records
+            if record["Video_ID"].strip()
         )
     )
     if not video_ids:
-        raise ValueError(f"No video IDs were found in {DATA_FILE}.")
+        raise ValueError(f"No video IDs were found in {DATABASE_FILE}.")
 
     refreshed_videos = {}
     for start in range(0, len(video_ids), BATCH_SIZE):
@@ -187,33 +271,52 @@ def refresh_dataset() -> int:
                 if field in statistics
             }
 
-    for column in ("Views", "Likes", "Comments", "Collected_Date"):
-        if column not in df.columns:
-            df[column] = pd.NA
-
     collected_at = datetime.now(timezone.utc).isoformat()
-    video_id_column = df["Video_ID"].astype("string").str.strip()
-    for video_id, statistics in refreshed_videos.items():
-        rows = video_id_column == video_id
-        for column, value in statistics.items():
-            df.loc[rows, column] = value
-        df.loc[rows, "Collected_Date"] = collected_at
+    with closing(connect_database()) as connection:
+        with connection:
+            for video_id, statistics in refreshed_videos.items():
+                assignments = [f"{column} = ?" for column in statistics]
+                values = list(statistics.values())
+                assignments.append("Collected_Date = ?")
+                values.extend((collected_at, video_id))
+                connection.execute(
+                    f"UPDATE videos SET {', '.join(assignments)} WHERE Video_ID = ?",
+                    values,
+                )
 
-    df.to_csv(DATA_FILE, index=False)
+    export_database_to_csv()
     return len(refreshed_videos)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Collect and store YouTube data.")
+    parser.add_argument(
+        "--export",
+        action="store_true",
+        help="Export the SQLite database to the CSV file and exit.",
+    )
+    args = parser.parse_args()
+    if args.export:
+        exported_count = export_database_to_csv()
+        print(f"Exported {exported_count} videos from {DATABASE_FILE} to {DATA_FILE}.")
+        return
+
     print(f"Refreshing video statistics every {REFRESH_INTERVAL_SECONDS} seconds.")
     try:
         while True:
             cycle_started = time.monotonic()
-            dataset_missing = not DATA_FILE.exists()
+            initialize_database()
+            with closing(connect_database()) as connection:
+                dataset_missing = (
+                    connection.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+                    == 0
+                )
             refreshed_count = refresh_dataset()
             action = "created dataset with" if dataset_missing else "refreshed"
             print(
                 f"{datetime.now(timezone.utc).isoformat()}: "
-                f"{action} {refreshed_count} videos in {DATA_FILE}"
+                f"{action} {refreshed_count} videos in {DATABASE_FILE} "
+                f"and exported to {DATA_FILE}"
             )
             time.sleep(
                 max(

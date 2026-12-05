@@ -1,14 +1,15 @@
 # YouTube Trending Video Analysis
 
-A small Python data-collection project that gathers Tamil and Tamil Nadu-related YouTube videos and periodically refreshes their view, like, and comment counts using the YouTube Data API v3.
+A small Python data-collection project that gathers Tamil and Tamil Nadu-related YouTube videos, stores them in SQLite, and periodically exports the latest data to CSV.
 
 ## What it does
 
 - Searches YouTube for Tamil Nadu and Tamil trending-video keywords in India.
 - Collects videos published during the target year configured in `youtube.py` (currently `2026`).
-- Saves video details and statistics to `TamilNadu_YouTube_Data.csv`.
+- Stores video details and statistics in `youtube_data.db`.
+- Exports the latest video details and statistics to `TamilNadu_YouTube_Data.csv`.
 - Refreshes statistics for the saved videos every 60 seconds while the script is running.
-- Creates the CSV from search results if it does not already exist.
+- Imports the existing CSV into SQLite the first time it runs, if the database is empty.
 
 The repository includes a CSV dataset collected previously, along with two project screenshots.
 
@@ -16,12 +17,12 @@ The repository includes a CSV dataset collected previously, along with two proje
 
 - Python 3
 - A YouTube Data API v3 API key
-- The Python packages `pandas` and `requests`
+- The Python package `requests` (SQLite support is included with Python)
 
 Install the packages:
 
 ```powershell
-python -m pip install pandas requests
+python -m pip install requests
 ```
 
 ## Configure the API key
@@ -49,6 +50,12 @@ python youtube.py
 ```
 
 The script continues refreshing until stopped with `Ctrl+C`. It prints a timestamp and the number of videos processed after each refresh.
+
+The SQLite database is the main data store. Each video is identified by its `Video_ID`, so a new refresh updates its saved statistics instead of creating duplicate rows. The CSV is regenerated from the database after each refresh. To export the database to CSV without calling the YouTube API, run:
+
+```powershell
+python youtube.py --export
+```
 
 ## Dataset
 

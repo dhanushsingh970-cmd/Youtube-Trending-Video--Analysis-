@@ -1,3 +1,6 @@
 .env
 __pycache__/
 *.py[cod]
+youtube_data.db
+youtube_data.db-shm
+youtube_data.db-wal
